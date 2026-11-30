@@ -1,5 +1,7 @@
 //! Media demuxing, decoding, and recording abstractions.
 
+pub mod recorder;
+
 use std::io::Read;
 
 use scrcpy_protocol::packet::PACKET_HEADER_SIZE;
@@ -284,6 +286,82 @@ pub mod h264 {
                 v_stride,
             };
             Ok(vec![frame])
+        }
+    }
+}
+
+#[cfg(feature = "aac")]
+pub mod aac {
+    use super::*;
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC};
+    use symphonia::core::formats::Packet;
+
+    /// Pure-Rust AAC-LC audio decoder backed by `symphonia`.
+    pub struct AacDecoder {
+        decoder: Option<Box<dyn Decoder>>,
+        sample_buf: Option<SampleBuffer<i16>>,
+    }
+
+    impl AacDecoder {
+        pub fn new() -> Self {
+            Self {
+                decoder: None,
+                sample_buf: None,
+            }
+        }
+    }
+
+    impl Default for AacDecoder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl AudioDecoder for AacDecoder {
+        fn decode(
+            &mut self,
+            header: &MediaPacketHeader,
+            payload: &[u8],
+        ) -> Result<Vec<AudioSamples>, MediaError> {
+            if header.is_config {
+                let mut params = CodecParameters::new();
+                params
+                    .for_codec(CODEC_TYPE_AAC)
+                    .with_extra_data(payload.to_vec().into_boxed_slice());
+                let dec = symphonia::default::get_codecs()
+                    .make(&params, &DecoderOptions::default())
+                    .map_err(|e| MediaError::Decoder(e.to_string()))?;
+                self.decoder = Some(dec);
+                self.sample_buf = None;
+                return Ok(Vec::new());
+            }
+
+            let Some(dec) = &mut self.decoder else {
+                return Ok(Vec::new());
+            };
+
+            let pkt = Packet::new_from_slice(0, header.pts, 0, payload);
+            let decoded = dec
+                .decode(&pkt)
+                .map_err(|e| MediaError::Decoder(e.to_string()))?;
+
+            let spec = *decoded.spec();
+            let duration = decoded.capacity() as u64;
+            let buf = self
+                .sample_buf
+                .get_or_insert_with(|| SampleBuffer::<i16>::new(duration, spec));
+            if buf.capacity() < decoded.frames() * spec.channels.count() {
+                *buf = SampleBuffer::<i16>::new(duration, spec);
+            }
+            buf.copy_interleaved_ref(decoded);
+
+            Ok(vec![AudioSamples {
+                sample_rate: spec.rate,
+                channels: spec.channels.count() as u16,
+                pts: header.pts,
+                pcm_i16: buf.samples().to_vec(),
+            }])
         }
     }
 }

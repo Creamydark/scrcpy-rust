@@ -7,11 +7,12 @@ license.workspace = true
 [dependencies]
 scrcpy-protocol = { path = "../scrcpy-protocol" }
 scrcpy-adb = { path = "../scrcpy-adb" }
-scrcpy-media = { path = "../scrcpy-media", features = ["openh264"] }
+scrcpy-media = { path = "../scrcpy-media", features = ["openh264", "aac"] }
 scrcpy-ui = { path = "../scrcpy-ui" }
 eframe = "0.29"
 cpal = "0.15"
 arboard = "3"
+rfd = "0.15"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

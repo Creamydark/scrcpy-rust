@@ -1,15 +1,33 @@
 //! ADB orchestration, tunnel management, and `scrcpy-server` lifecycle.
 
+pub mod native_adb;
+
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use scrcpy_protocol::packet::DEVICE_NAME_FIELD_LENGTH;
 use scrcpy_protocol::{CodecId, DeviceInfo};
 use thiserror::Error;
 use tracing::{debug, info};
+
+/// Handle to a running `scrcpy-server` session over native ADB TCP.
+pub struct ServerHandle {
+    _stream: Option<TcpStream>,
+}
+
+impl ServerHandle {
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        self._stream.take();
+        Ok(())
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Remote path on the Android device where `scrcpy-server` is pushed.
 pub const DEVICE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
@@ -200,17 +218,21 @@ impl AdbClient {
         cmd
     }
 
-    fn run_checked(&self, args: &[&str]) -> Result<String, AdbError> {
-        debug!(?args, "running adb");
-        let output = self.base_cmd().args(args).output()?;
+    fn ensure_server_running(&self) -> Result<(), AdbError> {
+        if native_adb::connect_adb_server().is_ok() {
+            return Ok(());
+        }
+        debug!("ADB server not listening on 5037; bootstrapping with adb start-server");
+        let output = self.base_cmd().arg("start-server").output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(AdbError::CommandFailed(stderr));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(())
     }
 
     pub fn push_server(&self, local_path: &Path) -> Result<(), AdbError> {
+        self.ensure_server_running()?;
         let resolved = if local_path.exists() {
             local_path.to_path_buf()
         } else if local_path.is_relative() {
@@ -222,44 +244,37 @@ impl AdbClient {
         } else {
             local_path.to_path_buf()
         };
+        let bytes = std::fs::read(&resolved)?;
         let local = resolved.to_string_lossy();
-        info!(%local, remote = DEVICE_SERVER_PATH, "pushing scrcpy-server");
-        self.run_checked(&["push", &local, DEVICE_SERVER_PATH])?;
-        Ok(())
+        info!(%local, remote = DEVICE_SERVER_PATH, bytes = bytes.len(), "pushing scrcpy-server via native ADB");
+        native_adb::sync_push(self.serial.as_deref(), DEVICE_SERVER_PATH, &bytes)
     }
 
     pub fn reverse_create(&self, remote_socket: &str, local_port: u16) -> Result<(), AdbError> {
-        let remote = format!("localabstract:{remote_socket}");
-        let local = format!("tcp:{local_port}");
-        self.run_checked(&["reverse", &remote, &local])?;
-        Ok(())
+        self.ensure_server_running()?;
+        native_adb::reverse_create(self.serial.as_deref(), remote_socket, local_port)
     }
 
     pub fn reverse_remove(&self, remote_socket: &str) -> Result<(), AdbError> {
-        let remote = format!("localabstract:{remote_socket}");
-        self.run_checked(&["reverse", "--remove", &remote])?;
-        Ok(())
+        native_adb::reverse_remove(self.serial.as_deref(), remote_socket)
     }
 
     pub fn forward_create(&self, local_port: u16, remote_socket: &str) -> Result<(), AdbError> {
-        let local = format!("tcp:{local_port}");
-        let remote = format!("localabstract:{remote_socket}");
-        self.run_checked(&["forward", &local, &remote])?;
-        Ok(())
+        self.ensure_server_running()?;
+        native_adb::forward_create(self.serial.as_deref(), local_port, remote_socket)
     }
 
     pub fn forward_remove(&self, local_port: u16) -> Result<(), AdbError> {
-        let local = format!("tcp:{local_port}");
-        self.run_checked(&["forward", "--remove", &local])?;
-        Ok(())
+        native_adb::forward_remove(self.serial.as_deref(), local_port)
     }
 
-    /// List connected USB and wireless devices via `adb devices -l`.
+    /// List connected USB and wireless devices via native ADB `host:devices-l`.
     pub fn list_devices() -> Result<Vec<AdbDevice>, AdbError> {
         let client = Self::new(None);
-        let out = client.run_checked(&["devices", "-l"])?;
+        client.ensure_server_running()?;
+        let out = native_adb::list_devices_raw()?;
         let mut devices = Vec::new();
-        for line in out.lines().skip(1) {
+        for line in out.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -283,7 +298,8 @@ impl AdbClient {
 
     /// Query the device's Wi-Fi IPv4 address via `ip route` (preferring `wlan*`).
     pub fn get_device_ip(&self) -> Result<String, AdbError> {
-        let out = self.run_checked(&["shell", "ip", "route"])?;
+        self.ensure_server_running()?;
+        let out = native_adb::shell_exec(self.serial.as_deref(), "ip route")?;
         let mut fallback = None;
         for line in out.lines() {
             if let Some(idx) = line.find("src ") {
@@ -313,15 +329,15 @@ impl AdbClient {
 
     /// Restart `adbd` on the device listening on TCP port `port` (e.g. 5555).
     pub fn enable_tcpip(&self, port: u16) -> Result<(), AdbError> {
-        let port_str = port.to_string();
-        self.run_checked(&["tcpip", &port_str])?;
-        Ok(())
+        self.ensure_server_running()?;
+        native_adb::enable_tcpip(self.serial.as_deref(), port)
     }
 
     /// Connect to a wireless ADB device (`ip:port`).
     pub fn connect_wireless(addr: &str) -> Result<String, AdbError> {
         let client = Self::new(None);
-        let out = client.run_checked(&["connect", addr])?;
+        client.ensure_server_running()?;
+        let out = native_adb::host_connect(addr)?;
         let trimmed = out.trim().to_string();
         if trimmed.contains("failed") || trimmed.contains("cannot") || trimmed.contains("unable") {
             return Err(AdbError::CommandFailed(trimmed));
@@ -332,23 +348,22 @@ impl AdbClient {
     /// Disconnect a wireless ADB device (`ip:port`).
     pub fn disconnect_wireless(addr: &str) -> Result<String, AdbError> {
         let client = Self::new(None);
-        Ok(client.run_checked(&["disconnect", addr])?.trim().to_string())
+        client.ensure_server_running()?;
+        Ok(native_adb::host_disconnect(addr)?.trim().to_string())
     }
 
-    /// Spawn `scrcpy-server` on the Android device via `app_process`.
-    pub fn spawn_server(&self, params: &ServerParams) -> Result<Child, AdbError> {
+    /// Spawn `scrcpy-server` on the Android device via native ADB `shell:`.
+    pub fn spawn_server(&self, params: &ServerParams) -> Result<ServerHandle, AdbError> {
+        self.ensure_server_running()?;
         let server_args = params.to_server_args().join(" ");
         let shell_cmd = format!(
             "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {server_args}"
         );
-        info!(%shell_cmd, "starting scrcpy-server");
-        let child = self
-            .base_cmd()
-            .args(["shell", &shell_cmd])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        Ok(child)
+        info!(%shell_cmd, "starting scrcpy-server via native ADB");
+        let stream = native_adb::spawn_shell(self.serial.as_deref(), &shell_cmd)?;
+        Ok(ServerHandle {
+            _stream: Some(stream),
+        })
     }
 }
 

@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,7 +9,10 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, StreamConfig};
-use scrcpy_media::{DemuxedItem, StreamDemuxer};
+use scrcpy_media::aac::AacDecoder;
+use scrcpy_media::recorder::MkvRecorder;
+use scrcpy_media::{AudioDecoder, DemuxedItem, StreamDemuxer};
+use scrcpy_protocol::CodecId;
 use tracing::{info, warn};
 
 /// Target sample rate used by `scrcpy-server` for `audio_codec=raw`.
@@ -36,7 +41,10 @@ impl Drop for AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn start(audio_stream: TcpStream) -> Option<Self> {
+    pub fn start(
+        audio_stream: TcpStream,
+        recorder: Option<Arc<Mutex<MkvRecorder<BufWriter<File>>>>>,
+    ) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_audio = Arc::clone(&stop);
 
@@ -58,19 +66,57 @@ impl AudioPlayer {
             };
             info!(codec = ?demuxer.codec_id(), "audio stream connected");
 
+            let mut aac_decoder = if demuxer.codec_id() == CodecId::Aac {
+                Some(AacDecoder::new())
+            } else {
+                None
+            };
             let mut scratch = Vec::with_capacity(2048);
+            let mut pcm_bytes = Vec::with_capacity(4096);
+
             while !stop_reader.load(Ordering::Relaxed) {
                 match demuxer.next_item() {
                     Ok(DemuxedItem::Media { header, payload }) => {
-                        if header.is_config || payload.is_empty() {
-                            continue;
-                        }
                         scratch.clear();
-                        scratch.extend(
-                            payload
-                                .chunks_exact(2)
-                                .map(|c| i16::from_le_bytes([c[0], c[1]])),
-                        );
+                        if let Some(dec) = &mut aac_decoder {
+                            match dec.decode(&header, &payload) {
+                                Ok(chunks) => {
+                                    for ch in chunks {
+                                        scratch.extend_from_slice(&ch.pcm_i16);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "AAC decode error");
+                                    continue;
+                                }
+                            }
+                            if scratch.is_empty() {
+                                continue;
+                            }
+                            if let Some(rec) = &recorder {
+                                pcm_bytes.clear();
+                                for &s in &scratch {
+                                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                                }
+                                if let Ok(mut r) = rec.lock() {
+                                    let _ = r.write_audio(&header, &pcm_bytes);
+                                }
+                            }
+                        } else {
+                            if header.is_config || payload.is_empty() {
+                                continue;
+                            }
+                            if let Some(rec) = &recorder {
+                                if let Ok(mut r) = rec.lock() {
+                                    let _ = r.write_audio(&header, &payload);
+                                }
+                            }
+                            scratch.extend(
+                                payload
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]])),
+                            );
+                        }
 
                         if let Ok(mut st) = prod_state.lock() {
                             st.samples.extend(&scratch);

@@ -93,9 +93,9 @@ cargo build -p scrcpy-cli --release
 - [x] Low-latency pure-Rust `cpal` audio playback
 - [x] Keyboard text/keycode injection, scroll wheel, and bi-directional clipboard sync
 - [ ] Hardware-accelerated video decoding (Media Foundation / D3D11VA / VideoToolbox / VAAPI) & H.265 / AV1 support
-- [ ] Opus / AAC compressed audio decoding for low-bandwidth Wi-Fi networks
-- [ ] Zero-transcode MP4 / MKV stream recording
-- [ ] Pure-Rust native ADB client (removing external `adb` binary requirement)
+- [x] Pure-Rust AAC compressed audio decoding for low-bandwidth Wi-Fi networks (`symphonia`)
+- [x] Zero-transcode MP4 / MKV stream recording
+- [x] Pure-Rust native ADB TCP client (`127.0.0.1:5037`, eliminating per-command `adb` subprocesses)
 
 ---
 

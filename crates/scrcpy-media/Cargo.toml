@@ -9,8 +9,10 @@ scrcpy-protocol = { path = "../scrcpy-protocol" }
 thiserror.workspace = true
 ffmpeg-next = { version = "7", optional = true }
 openh264 = { version = "0.6", optional = true }
+symphonia = { version = "0.5", default-features = false, features = ["aac"], optional = true }
 
 [features]
 default = []
 ffmpeg = ["dep:ffmpeg-next"]
 openh264 = ["dep:openh264"]
+aac = ["dep:symphonia"]

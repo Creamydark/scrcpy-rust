@@ -4,14 +4,14 @@ mod apple_ui;
 mod audio_player;
 mod yuv_renderer;
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apple_ui::{
     apply_visuals, compact_button, device_row, elevated_card, install_clean_fonts, ios_switch,
@@ -20,8 +20,9 @@ use apple_ui::{
 };
 use audio_player::AudioPlayer;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Vec2};
-use scrcpy_adb::{accept_reverse_streams, AdbClient, AdbDevice, ServerParams};
+use scrcpy_adb::{accept_reverse_streams, AdbClient, AdbDevice, ServerHandle, ServerParams};
 use scrcpy_media::h264::OpenH264Decoder;
+use scrcpy_media::recorder::MkvRecorder;
 use scrcpy_media::{DemuxedItem, StreamDemuxer, VideoDecoder};
 use scrcpy_protocol::{
     CodecId, ControlMsg, CopyKey, DeviceMsg, Size, MSG_MAX_SIZE, POINTER_ID_MOUSE,
@@ -74,10 +75,11 @@ struct ActiveSession {
     video_size: Size,
     rx: Receiver<MirrorEvent>,
     control_tx: Option<Sender<ControlMsg>>,
-    server_child: Child,
+    server_child: ServerHandle,
     adb: AdbClient,
     yuv_renderer: Arc<Mutex<YuvGlRenderer>>,
     _audio_player: Option<AudioPlayer>,
+    recorder: Option<(PathBuf, Arc<Mutex<MkvRecorder<BufWriter<File>>>>)>,
     pointer_down: bool,
     last_sized_for: Option<Size>,
     last_win_size: Option<Vec2>,
@@ -85,12 +87,19 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn stop(mut self) {
+    fn stop(mut self) -> Option<PathBuf> {
         if let Err(e) = self.adb.reverse_remove(&self.socket_name) {
             warn!(error = %e, "failed to remove adb reverse tunnel");
         }
         let _ = self.server_child.kill();
         let _ = self.server_child.wait();
+        if let Some((path, rec)) = self.recorder {
+            if let Ok(mut r) = rec.lock() {
+                let _ = r.finish();
+            }
+            return Some(path);
+        }
+        None
     }
 }
 
@@ -104,7 +113,10 @@ struct ScrcpyApp {
     video_bit_rate: u32,
     stay_awake: bool,
     audio_enabled: bool,
+    audio_codec: CodecId,
     audio_dup: bool,
+    record_enabled: bool,
+    record_dir: PathBuf,
     status_msg: String,
     is_error: bool,
     wireless_busy: bool,
@@ -124,7 +136,10 @@ impl ScrcpyApp {
             video_bit_rate: 16_000_000,
             stay_awake: true,
             audio_enabled: true,
+            audio_codec: CodecId::Raw,
             audio_dup: false,
+            record_enabled: false,
+            record_dir: default_record_dir(),
             status_msg: "Ready to connect via USB or Wi-Fi".to_string(),
             is_error: false,
             wireless_busy: false,
@@ -265,7 +280,7 @@ impl ScrcpyApp {
             audio: self.audio_enabled,
             control: true,
             video_codec: CodecId::H264,
-            audio_codec: CodecId::Raw,
+            audio_codec: self.audio_codec,
             audio_source: if self.audio_dup {
                 Some("playback".to_string())
             } else {
@@ -340,11 +355,40 @@ impl ScrcpyApp {
             }
         };
 
-        let audio_player = streams.audio.and_then(AudioPlayer::start);
+        let recorder = if self.record_enabled {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::create_dir_all(&self.record_dir);
+            let path = self.record_dir.join(format!("scrcpy-{ts}.mkv"));
+            match File::create(&path) {
+                Ok(file) => {
+                    let rec = Arc::new(Mutex::new(MkvRecorder::new(
+                        BufWriter::new(file),
+                        1080,
+                        2400,
+                        self.audio_enabled,
+                    )));
+                    Some((path, rec))
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to create recording file");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let audio_player = streams
+            .audio
+            .and_then(|s| AudioPlayer::start(s, recorder.as_ref().map(|(_, r)| Arc::clone(r))));
         let control_tx = streams.control.map(spawn_control_io);
         let (tx, rx) = mpsc::channel::<MirrorEvent>();
         let yuv_renderer = YuvGlRenderer::new_shared();
         let decoder_renderer = Arc::clone(&yuv_renderer);
+        let vid_recorder = recorder.as_ref().map(|(_, r)| Arc::clone(r));
         let repaint_ctx = ctx.clone();
 
         thread::spawn(move || {
@@ -360,6 +404,11 @@ impl ScrcpyApp {
             loop {
                 match demuxer.next_item() {
                     Ok(DemuxedItem::Session(s)) => {
+                        if let Some(rec) = &vid_recorder {
+                            if let Ok(mut r) = rec.lock() {
+                                r.update_dimensions(s.width, s.height);
+                            }
+                        }
                         let _ = tx.send(MirrorEvent::Session {
                             width: s.width,
                             height: s.height,
@@ -367,6 +416,11 @@ impl ScrcpyApp {
                         repaint_ctx.request_repaint();
                     }
                     Ok(DemuxedItem::Media { header, payload }) => {
+                        if let Some(rec) = &vid_recorder {
+                            if let Ok(mut r) = rec.lock() {
+                                let _ = r.write_video(&header, &payload);
+                            }
+                        }
                         match decoder.decode(&header, &payload) {
                             Ok(frames) => {
                                 for frame in frames {
@@ -407,6 +461,7 @@ impl ScrcpyApp {
             adb,
             yuv_renderer,
             _audio_player: audio_player,
+            recorder,
             pointer_down: false,
             last_sized_for: None,
             last_win_size: None,
@@ -802,15 +857,63 @@ impl ScrcpyApp {
                             ios_switch(ui, &mut self.audio_enabled, p);
 
                             if self.audio_enabled {
-                                ui.add_space(20.0);
+                                ui.add_space(12.0);
+                                segmented_control(
+                                    ui,
+                                    &mut self.audio_codec,
+                                    &[(CodecId::Raw, "Raw"), (CodecId::Aac, "AAC")],
+                                    p,
+                                );
+                                ui.add_space(12.0);
                                 ui.label(
-                                    RichText::new("Play on Phone Speaker")
+                                    RichText::new("Phone Speaker")
                                         .size(13.5)
                                         .color(p.text_primary),
                                 );
                                 ios_switch(ui, &mut self.audio_dup, p);
                             }
+
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("Record (.mkv)")
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                            );
+                            ios_switch(ui, &mut self.record_enabled, p);
                         });
+
+                        if self.record_enabled {
+                            settings_divider(ui, p);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Save To")
+                                        .size(13.5)
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(8.0);
+                                let dir_str = self.record_dir.to_string_lossy().into_owned();
+                                ui.label(
+                                    RichText::new(dir_str)
+                                        .size(12.5)
+                                        .color(p.text_secondary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if compact_button(ui, "Choose Folder...", false, p)
+                                            .clicked()
+                                        {
+                                            if let Some(folder) = rfd::FileDialog::new()
+                                                .set_directory(&self.record_dir)
+                                                .pick_folder()
+                                            {
+                                                self.record_dir = folder;
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
                     });
             });
     }
@@ -820,6 +923,10 @@ impl ScrcpyApp {
         let mut disconnect_reason: Option<String> = None;
 
         if let Some(session) = &mut self.session {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                should_stop = true;
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 should_stop = true;
             }
@@ -1018,11 +1125,13 @@ impl ScrcpyApp {
             should_stop = true;
         }
         if should_stop {
-            if let Some(session) = self.session.take() {
-                session.stop();
-            }
+            let saved = self.session.take().and_then(|s| s.stop());
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(LAUNCHER_SIZE)));
             self.refresh_devices();
+            if let Some(path) = saved {
+                self.status_msg = format!("Saved recording to {}", path.display());
+                self.is_error = false;
+            }
         }
     }
 }
@@ -1092,6 +1201,17 @@ fn map_egui_key_to_android(key: egui::Key) -> Option<u32> {
         Key::PageDown => Some(93),
         _ => None,
     }
+}
+
+fn default_record_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let videos = PathBuf::from(&profile).join("Videos");
+        if videos.is_dir() {
+            return videos;
+        }
+        return PathBuf::from(profile);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn normalize_wireless_addr(raw: &str) -> Result<String, String> {
