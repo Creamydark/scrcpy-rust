@@ -281,21 +281,34 @@ impl AdbClient {
         Ok(devices)
     }
 
-    /// Query the device's Wi-Fi IPv4 address via `ip route`.
+    /// Query the device's Wi-Fi IPv4 address via `ip route` (preferring `wlan*`).
     pub fn get_device_ip(&self) -> Result<String, AdbError> {
         let out = self.run_checked(&["shell", "ip", "route"])?;
+        let mut fallback = None;
         for line in out.lines() {
             if let Some(idx) = line.find("src ") {
                 if let Some(ip) = line[idx + 4..].split_whitespace().next() {
-                    if !ip.starts_with("127.") {
+                    if ip.starts_with("127.") {
+                        continue;
+                    }
+                    if line.contains(" dev wlan") {
                         return Ok(ip.to_string());
+                    }
+                    if fallback.is_none()
+                        && (ip.starts_with("192.168.")
+                            || ip.starts_with("10.")
+                            || ip.starts_with("172."))
+                    {
+                        fallback = Some(ip.to_string());
                     }
                 }
             }
         }
-        Err(AdbError::CommandFailed(
-            "could not determine device Wi-Fi IP (is Wi-Fi connected?)".to_string(),
-        ))
+        fallback.ok_or_else(|| {
+            AdbError::CommandFailed(
+                "could not determine device Wi-Fi IP (is Wi-Fi connected?)".to_string(),
+            )
+        })
     }
 
     /// Restart `adbd` on the device listening on TCP port `port` (e.g. 5555).

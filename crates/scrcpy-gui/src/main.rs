@@ -4,7 +4,7 @@ mod apple_ui;
 mod audio_player;
 mod yuv_renderer;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Child;
@@ -22,8 +22,10 @@ use audio_player::AudioPlayer;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Vec2};
 use scrcpy_adb::{accept_reverse_streams, AdbClient, AdbDevice, ServerParams};
 use scrcpy_media::h264::OpenH264Decoder;
-use scrcpy_media::{DemuxedItem, StreamDemuxer, VideoDecoder, VideoFrame};
-use scrcpy_protocol::{CodecId, ControlMsg, Size, POINTER_ID_MOUSE};
+use scrcpy_media::{DemuxedItem, StreamDemuxer, VideoDecoder};
+use scrcpy_protocol::{
+    CodecId, ControlMsg, CopyKey, DeviceMsg, Size, MSG_MAX_SIZE, POINTER_ID_MOUSE,
+};
 use scrcpy_ui::map_window_to_device;
 use tracing::{info, warn};
 use yuv_renderer::YuvGlRenderer;
@@ -58,9 +60,13 @@ fn main() -> eframe::Result<()> {
 }
 
 enum MirrorEvent {
-    Frame(VideoFrame),
     Session { width: u32, height: u32 },
     Disconnected(String),
+}
+
+enum WirelessTaskResult {
+    Connected { msg: String, addr: String },
+    Error(String),
 }
 
 struct ActiveSession {
@@ -101,6 +107,8 @@ struct ScrcpyApp {
     audio_dup: bool,
     status_msg: String,
     is_error: bool,
+    wireless_busy: bool,
+    wireless_rx: Option<Receiver<WirelessTaskResult>>,
     session: Option<ActiveSession>,
 }
 
@@ -119,6 +127,8 @@ impl ScrcpyApp {
             audio_dup: false,
             status_msg: "Ready to connect via USB or Wi-Fi".to_string(),
             is_error: false,
+            wireless_busy: false,
+            wireless_rx: None,
             session: None,
         };
         app.refresh_devices();
@@ -157,35 +167,96 @@ impl ScrcpyApp {
         }
     }
 
-    fn pair_wireless_from_usb(&mut self, usb_serial: &str) {
-        let adb = AdbClient::new(Some(usb_serial.to_string()));
-        let ip = match adb.get_device_ip() {
-            Ok(ip) => ip,
-            Err(e) => {
-                self.status_msg = format!("Could not read Wi-Fi IP from device: {e}");
+    fn pair_wireless_from_usb(&mut self, usb_serial: &str, ctx: &egui::Context) {
+        if self.wireless_busy {
+            return;
+        }
+        self.wireless_busy = true;
+        self.is_error = false;
+        self.status_msg = "Enabling wireless mode on USB device...".to_string();
+
+        let usb_serial = usb_serial.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.wireless_rx = Some(rx);
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let adb = AdbClient::new(Some(usb_serial));
+            let ip = match adb.get_device_ip() {
+                Ok(ip) => ip,
+                Err(e) => {
+                    let _ = tx.send(WirelessTaskResult::Error(format!(
+                        "Could not read Wi-Fi IP from device: {e}"
+                    )));
+                    repaint_ctx.request_repaint();
+                    return;
+                }
+            };
+            if let Err(e) = adb.enable_tcpip(5555) {
+                let _ = tx.send(WirelessTaskResult::Error(format!(
+                    "Could not enable wireless mode: {e}"
+                )));
+                repaint_ctx.request_repaint();
+                return;
+            }
+            let addr = format!("{ip}:5555");
+            thread::sleep(Duration::from_millis(1500));
+            let res = match AdbClient::connect_wireless(&addr) {
+                Ok(_) => WirelessTaskResult::Connected {
+                    msg: format!("Wireless sync enabled at {addr}"),
+                    addr,
+                },
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(1000));
+                    match AdbClient::connect_wireless(&addr) {
+                        Ok(_) => WirelessTaskResult::Connected {
+                            msg: format!("Wireless sync enabled at {addr}"),
+                            addr,
+                        },
+                        Err(e) => {
+                            WirelessTaskResult::Error(format!("Wireless connection failed: {e}"))
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn connect_wireless_async(&mut self, raw_addr: &str, ctx: &egui::Context) {
+        if self.wireless_busy {
+            return;
+        }
+        let normalized = match normalize_wireless_addr(raw_addr) {
+            Ok(a) => a,
+            Err(msg) => {
+                self.status_msg = msg;
                 self.is_error = true;
                 return;
             }
         };
-        if let Err(e) = adb.enable_tcpip(5555) {
-            self.status_msg = format!("Could not enable wireless mode: {e}");
-            self.is_error = true;
-            return;
-        }
-        let addr = format!("{ip}:5555");
-        self.wireless_addr = addr.clone();
-        thread::sleep(Duration::from_millis(800));
-        match AdbClient::connect_wireless(&addr) {
-            Ok(_) => {
-                self.refresh_devices();
-                self.status_msg = format!("Wireless sync enabled at {addr}");
-                self.is_error = false;
-            }
-            Err(e) => {
-                self.status_msg = format!("Wireless connection failed: {e}");
-                self.is_error = true;
-            }
-        }
+
+        self.wireless_addr = normalized.clone();
+        self.wireless_busy = true;
+        self.is_error = false;
+        self.status_msg = format!("Connecting to {normalized}...");
+
+        let (tx, rx) = mpsc::channel();
+        self.wireless_rx = Some(rx);
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = match AdbClient::connect_wireless(&normalized) {
+                Ok(msg) => WirelessTaskResult::Connected {
+                    msg,
+                    addr: normalized,
+                },
+                Err(e) => WirelessTaskResult::Error(format!("Connection failed: {e}")),
+            };
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn start_mirroring(&mut self, serial: String, ctx: &egui::Context) {
@@ -270,8 +341,10 @@ impl ScrcpyApp {
         };
 
         let audio_player = streams.audio.and_then(AudioPlayer::start);
-        let control_tx = streams.control.map(spawn_control_writer);
+        let control_tx = streams.control.map(spawn_control_io);
         let (tx, rx) = mpsc::channel::<MirrorEvent>();
+        let yuv_renderer = YuvGlRenderer::new_shared();
+        let decoder_renderer = Arc::clone(&yuv_renderer);
         let repaint_ctx = ctx.clone();
 
         thread::spawn(move || {
@@ -297,8 +370,12 @@ impl ScrcpyApp {
                         match decoder.decode(&header, &payload) {
                             Ok(frames) => {
                                 for frame in frames {
-                                    if tx.send(MirrorEvent::Frame(frame)).is_err() {
-                                        return;
+                                    let _ = tx.send(MirrorEvent::Session {
+                                        width: frame.width,
+                                        height: frame.height,
+                                    });
+                                    if let Ok(mut r) = decoder_renderer.lock() {
+                                        r.queue_frame(frame);
                                     }
                                     repaint_ctx.request_repaint();
                                 }
@@ -328,7 +405,7 @@ impl ScrcpyApp {
             control_tx,
             server_child,
             adb,
-            yuv_renderer: YuvGlRenderer::new_shared(),
+            yuv_renderer,
             _audio_player: audio_player,
             pointer_down: false,
             last_sized_for: None,
@@ -338,7 +415,34 @@ impl ScrcpyApp {
     }
 }
 
-fn spawn_control_writer(mut stream: TcpStream) -> Sender<ControlMsg> {
+fn spawn_control_io(mut stream: TcpStream) -> Sender<ControlMsg> {
+    if let Ok(mut reader) = stream.try_clone() {
+        thread::spawn(move || {
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let mut clipboard = arboard::Clipboard::new().ok();
+            loop {
+                match reader.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() + n > MSG_MAX_SIZE {
+                            buf.clear();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Ok(Some((msg, consumed))) = DeviceMsg::deserialize(&buf) {
+                            buf.drain(..consumed);
+                            if let DeviceMsg::Clipboard { text } = msg {
+                                if let Some(cb) = &mut clipboard {
+                                    let _ = cb.set_text(text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let (tx, rx) = mpsc::channel::<ControlMsg>();
     thread::spawn(move || {
         let mut buf = Vec::with_capacity(64);
@@ -354,6 +458,25 @@ fn spawn_control_writer(mut stream: TcpStream) -> Sender<ControlMsg> {
 
 impl eframe::App for ScrcpyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.wireless_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.wireless_busy = false;
+                self.wireless_rx = None;
+                match result {
+                    WirelessTaskResult::Connected { msg, addr } => {
+                        self.wireless_addr = addr;
+                        self.refresh_devices();
+                        self.status_msg = msg;
+                        self.is_error = false;
+                    }
+                    WirelessTaskResult::Error(err) => {
+                        self.status_msg = err;
+                        self.is_error = true;
+                    }
+                }
+            }
+        }
+
         let palette = apply_visuals(ctx, self.theme_mode);
         if self.session.is_some() {
             self.render_mirror_view(ctx);
@@ -517,8 +640,15 @@ impl ScrcpyApp {
                                 self.start_mirroring(usb_serial.clone(), ctx);
                             }
                             ui.add_space(4.0);
-                            if secondary_action_button(ui, "Enable Wireless Sync", p).clicked() {
-                                self.pair_wireless_from_usb(&usb_serial);
+                            let pair_label = if self.wireless_busy {
+                                "Enabling Wireless..."
+                            } else {
+                                "Enable Wireless Sync"
+                            };
+                            if secondary_action_button(ui, pair_label, p).clicked()
+                                && !self.wireless_busy
+                            {
+                                self.pair_wireless_from_usb(&usb_serial, ctx);
                             }
                         }
                     });
@@ -553,19 +683,16 @@ impl ScrcpyApp {
                                 .hint_text("IP:Port (e.g. 192.168.1.10:5555)");
                             ui.add(edit);
 
-                            if compact_button(ui, "Connect", true, p).clicked() {
-                                let addr = self.wireless_addr.trim().to_string();
-                                match AdbClient::connect_wireless(&addr) {
-                                    Ok(msg) => {
-                                        self.refresh_devices();
-                                        self.status_msg = msg;
-                                        self.is_error = false;
-                                    }
-                                    Err(e) => {
-                                        self.status_msg = format!("Connection failed: {e}");
-                                        self.is_error = true;
-                                    }
-                                }
+                            let conn_label = if self.wireless_busy {
+                                "Connecting..."
+                            } else {
+                                "Connect"
+                            };
+                            if compact_button(ui, conn_label, true, p).clicked()
+                                && !self.wireless_busy
+                            {
+                                let addr = self.wireless_addr.clone();
+                                self.connect_wireless_async(&addr, ctx);
                             }
                         });
 
@@ -697,7 +824,6 @@ impl ScrcpyApp {
                 should_stop = true;
             }
 
-            let mut latest_frame: Option<VideoFrame> = None;
             while let Ok(ev) = session.rx.try_recv() {
                 match ev {
                     MirrorEvent::Session { width, height } => {
@@ -706,20 +832,9 @@ impl ScrcpyApp {
                             height: height as u16,
                         };
                     }
-                    MirrorEvent::Frame(f) => latest_frame = Some(f),
                     MirrorEvent::Disconnected(reason) => {
                         disconnect_reason = Some(reason);
                     }
-                }
-            }
-
-            if let Some(frame) = latest_frame {
-                session.video_size = Size {
-                    width: frame.width as u16,
-                    height: frame.height as u16,
-                };
-                if let Ok(mut renderer) = session.yuv_renderer.lock() {
-                    renderer.queue_frame(frame);
                 }
             }
 
@@ -860,6 +975,34 @@ impl ScrcpyApp {
                                     });
                                 }
                             }
+
+                            // Forward scroll wheel events
+                            let scroll = ui.input(|i| i.raw_scroll_delta);
+                            if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
+                                let hover = ui
+                                    .input(|i| i.pointer.hover_pos())
+                                    .unwrap_or(img_rect.center());
+                                if img_rect.contains(hover) {
+                                    let rel_x = (hover.x - img_rect.min.x) as i32;
+                                    let rel_y = (hover.y - img_rect.min.y) as i32;
+                                    let mapped = map_window_to_device(
+                                        rel_x,
+                                        rel_y,
+                                        draw_size.x.max(1.0) as u32,
+                                        draw_size.y.max(1.0) as u32,
+                                        session.video_size,
+                                    );
+                                    let _ = ctrl.send(ControlMsg::InjectScrollEvent {
+                                        position: mapped,
+                                        hscroll: (scroll.x / 40.0).clamp(-16.0, 16.0),
+                                        vscroll: (scroll.y / 40.0).clamp(-16.0, 16.0),
+                                        buttons: 0,
+                                    });
+                                }
+                            }
+
+                            // Forward keyboard text, navigation keys, and clipboard shortcuts
+                            forward_keyboard_events(ctx, ctrl);
                         }
                     } else {
                         ui.centered_and_justified(|ui| {
@@ -882,6 +1025,98 @@ impl ScrcpyApp {
             self.refresh_devices();
         }
     }
+}
+
+fn forward_keyboard_events(ctx: &egui::Context, ctrl: &Sender<ControlMsg>) {
+    let events = ctx.input(|i| i.events.clone());
+    for ev in events {
+        match ev {
+            egui::Event::Text(text) if !text.is_empty() => {
+                let _ = ctrl.send(ControlMsg::InjectText { text });
+            }
+            egui::Event::Paste(text) if !text.is_empty() => {
+                let _ = ctrl.send(ControlMsg::SetClipboard {
+                    sequence: 0,
+                    text,
+                    paste: true,
+                });
+            }
+            egui::Event::Copy => {
+                let _ = ctrl.send(ControlMsg::GetClipboard {
+                    copy_key: CopyKey::Copy,
+                });
+            }
+            egui::Event::Cut => {
+                let _ = ctrl.send(ControlMsg::GetClipboard {
+                    copy_key: CopyKey::Cut,
+                });
+            }
+            egui::Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                if modifiers.ctrl || modifiers.command {
+                    continue;
+                }
+                if let Some(keycode) = map_egui_key_to_android(key) {
+                    let _ = ctrl.send(ControlMsg::InjectKeycode {
+                        action: if pressed { 0 } else { 1 },
+                        keycode,
+                        repeat: u32::from(repeat),
+                        metastate: 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn map_egui_key_to_android(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    match key {
+        Key::Enter => Some(66),
+        Key::Backspace => Some(67),
+        Key::Tab => Some(61),
+        Key::Delete => Some(112),
+        Key::ArrowUp => Some(19),
+        Key::ArrowDown => Some(20),
+        Key::ArrowLeft => Some(21),
+        Key::ArrowRight => Some(22),
+        Key::Home => Some(122),
+        Key::End => Some(123),
+        Key::PageUp => Some(92),
+        Key::PageDown => Some(93),
+        _ => None,
+    }
+}
+
+fn normalize_wireless_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter an IP address (e.g. 192.168.1.10:5555)".to_string());
+    }
+    let candidate = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:5555")
+    };
+    let Some((host, port_str)) = candidate.rsplit_once(':') else {
+        return Err("Invalid address format — expected IP:Port".to_string());
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err("Invalid IP address or hostname".to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "Port must be a number between 1 and 65535".to_string())?;
+    if port == 0 {
+        return Err("Port must be between 1 and 65535".to_string());
+    }
+    Ok(format!("{host}:{port}"))
 }
 
 fn settings_divider(ui: &mut egui::Ui, p: &ApplePalette) {

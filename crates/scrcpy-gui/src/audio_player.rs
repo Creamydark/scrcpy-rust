@@ -13,9 +13,17 @@ use tracing::{info, warn};
 /// Target sample rate used by `scrcpy-server` for `audio_codec=raw`.
 const SCRCPY_AUDIO_SAMPLE_RATE: u32 = 48_000;
 const SCRCPY_AUDIO_CHANNELS: usize = 2;
-/// Cap buffered audio to ~40ms and trim to ~20ms on overflow to minimize latency.
-const MAX_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 40) / 1000;
-const TARGET_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 20) / 1000;
+
+/// Pre-buffer ~25ms before starting playback to absorb 21.3ms packet jitter.
+const PREBUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 25) / 1000;
+/// Trim back to ~35ms if network bursts push the queue past ~75ms.
+const TARGET_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 35) / 1000;
+const MAX_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 75) / 1000;
+
+struct RingState {
+    samples: VecDeque<i16>,
+    primed: bool,
+}
 
 pub struct AudioPlayer {
     stop: Arc<AtomicBool>,
@@ -32,9 +40,11 @@ impl AudioPlayer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_audio = Arc::clone(&stop);
 
-        let buffer: Arc<Mutex<VecDeque<i16>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFER_SAMPLES)));
-        let prod_buf = Arc::clone(&buffer);
+        let state = Arc::new(Mutex::new(RingState {
+            samples: VecDeque::with_capacity(MAX_BUFFER_SAMPLES),
+            primed: false,
+        }));
+        let prod_state = Arc::clone(&state);
         let stop_reader = Arc::clone(&stop);
 
         // Spawn reader thread for `scrcpy-server` raw PCM_S16LE audio stream.
@@ -48,19 +58,28 @@ impl AudioPlayer {
             };
             info!(codec = ?demuxer.codec_id(), "audio stream connected");
 
+            let mut scratch = Vec::with_capacity(2048);
             while !stop_reader.load(Ordering::Relaxed) {
                 match demuxer.next_item() {
                     Ok(DemuxedItem::Media { header, payload }) => {
                         if header.is_config || payload.is_empty() {
                             continue;
                         }
-                        if let Ok(mut q) = prod_buf.lock() {
-                            for chunk in payload.chunks_exact(2) {
-                                q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
+                        scratch.clear();
+                        scratch.extend(
+                            payload
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes([c[0], c[1]])),
+                        );
+
+                        if let Ok(mut st) = prod_state.lock() {
+                            st.samples.extend(&scratch);
+                            if !st.primed && st.samples.len() >= PREBUFFER_SAMPLES {
+                                st.primed = true;
                             }
-                            if q.len() > MAX_BUFFER_SAMPLES {
-                                while q.len() > TARGET_BUFFER_SAMPLES {
-                                    q.pop_front();
+                            if st.samples.len() > MAX_BUFFER_SAMPLES {
+                                while st.samples.len() > TARGET_BUFFER_SAMPLES {
+                                    st.samples.pop_front();
                                 }
                             }
                         }
@@ -106,14 +125,14 @@ impl AudioPlayer {
                 "starting pure-Rust cpal audio output"
             );
 
-            let cons_buf = Arc::clone(&buffer);
+            let cons_state = Arc::clone(&state);
             let err_fn = |err| warn!(error = %err, "cpal audio stream error");
 
             let stream = match sample_format {
                 SampleFormat::F32 => device.build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        fill_output(data, out_channels, &cons_buf, |s| s as f32 / 32768.0);
+                        fill_output(data, out_channels, &cons_state, |s| s as f32 / 32768.0);
                     },
                     err_fn,
                     None,
@@ -121,7 +140,7 @@ impl AudioPlayer {
                 SampleFormat::I16 => device.build_output_stream(
                     &config,
                     move |data: &mut [i16], _| {
-                        fill_output(data, out_channels, &cons_buf, |s| s);
+                        fill_output(data, out_channels, &cons_state, |s| s);
                     },
                     err_fn,
                     None,
@@ -129,7 +148,7 @@ impl AudioPlayer {
                 SampleFormat::U16 => device.build_output_stream(
                     &config,
                     move |data: &mut [u16], _| {
-                        fill_output(data, out_channels, &cons_buf, |s| {
+                        fill_output(data, out_channels, &cons_state, |s| {
                             (s as i32 + 32768) as u16
                         });
                     },
@@ -167,17 +186,29 @@ impl AudioPlayer {
 fn fill_output<T: Copy + Default>(
     data: &mut [T],
     out_channels: usize,
-    buf: &Arc<Mutex<VecDeque<i16>>>,
+    state: &Arc<Mutex<RingState>>,
     convert: impl Fn(i16) -> T,
 ) {
-    let Ok(mut q) = buf.lock() else {
+    let Ok(mut st) = state.lock() else {
         data.fill(T::default());
         return;
     };
 
+    if !st.primed {
+        data.fill(T::default());
+        return;
+    }
+
+    let needed = data.len() / out_channels.max(1) * 2;
+    if st.samples.len() < needed && st.samples.is_empty() {
+        st.primed = false;
+        data.fill(T::default());
+        return;
+    }
+
     for frame in data.chunks_mut(out_channels.max(1)) {
-        let l = q.pop_front().unwrap_or(0);
-        let r = q.pop_front().unwrap_or(l);
+        let l = st.samples.pop_front().unwrap_or(0);
+        let r = st.samples.pop_front().unwrap_or(l);
         if out_channels == 1 {
             let mono = ((l as i32 + r as i32) / 2) as i16;
             frame[0] = convert(mono);

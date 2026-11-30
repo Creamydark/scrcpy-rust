@@ -91,7 +91,7 @@ cargo build -p scrcpy-cli --release
 - [x] Modern Light/Dark desktop launcher (`scrcpy-gui`) and headless CLI (`scrcpy-cli`)
 - [x] OpenGL 3.3 YUV420P fragment shader renderer with aspect-ratio window snapping
 - [x] Low-latency pure-Rust `cpal` audio playback
-- [ ] Keyboard text/keycode injection, scroll wheel, and bi-directional clipboard sync
+- [x] Keyboard text/keycode injection, scroll wheel, and bi-directional clipboard sync
 - [ ] Hardware-accelerated video decoding (Media Foundation / D3D11VA / VideoToolbox / VAAPI) & H.265 / AV1 support
 - [ ] Opus / AAC compressed audio decoding for low-bandwidth Wi-Fi networks
 - [ ] Zero-transcode MP4 / MKV stream recording

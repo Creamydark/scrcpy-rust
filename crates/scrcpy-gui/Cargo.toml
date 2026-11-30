@@ -11,6 +11,7 @@ scrcpy-media = { path = "../scrcpy-media", features = ["openh264"] }
 scrcpy-ui = { path = "../scrcpy-ui" }
 eframe = "0.29"
 cpal = "0.15"
+arboard = "3"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
