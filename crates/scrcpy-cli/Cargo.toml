@@ -1,0 +1,13 @@
+[package]
+name = "scrcpy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scrcpy-protocol = { path = "../scrcpy-protocol" }
+scrcpy-adb = { path = "../scrcpy-adb" }
+scrcpy-media = { path = "../scrcpy-media" }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

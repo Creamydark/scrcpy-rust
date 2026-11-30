@@ -1,0 +1,192 @@
+use std::collections::VecDeque;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, SampleFormat, StreamConfig};
+use scrcpy_media::{DemuxedItem, StreamDemuxer};
+use tracing::{info, warn};
+
+/// Target sample rate used by `scrcpy-server` for `audio_codec=raw`.
+const SCRCPY_AUDIO_SAMPLE_RATE: u32 = 48_000;
+const SCRCPY_AUDIO_CHANNELS: usize = 2;
+/// Cap buffered audio to ~40ms and trim to ~20ms on overflow to minimize latency.
+const MAX_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 40) / 1000;
+const TARGET_BUFFER_SAMPLES: usize = (SCRCPY_AUDIO_SAMPLE_RATE as usize * SCRCPY_AUDIO_CHANNELS * 20) / 1000;
+
+pub struct AudioPlayer {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl AudioPlayer {
+    pub fn start(audio_stream: TcpStream) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_audio = Arc::clone(&stop);
+
+        let buffer: Arc<Mutex<VecDeque<i16>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFER_SAMPLES)));
+        let prod_buf = Arc::clone(&buffer);
+        let stop_reader = Arc::clone(&stop);
+
+        // Spawn reader thread for `scrcpy-server` raw PCM_S16LE audio stream.
+        thread::spawn(move || {
+            let mut demuxer = match StreamDemuxer::connect(audio_stream) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(error = %e, "audio stream connect failed");
+                    return;
+                }
+            };
+            info!(codec = ?demuxer.codec_id(), "audio stream connected");
+
+            while !stop_reader.load(Ordering::Relaxed) {
+                match demuxer.next_item() {
+                    Ok(DemuxedItem::Media { header, payload }) => {
+                        if header.is_config || payload.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut q) = prod_buf.lock() {
+                            for chunk in payload.chunks_exact(2) {
+                                q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
+                            }
+                            if q.len() > MAX_BUFFER_SAMPLES {
+                                while q.len() > TARGET_BUFFER_SAMPLES {
+                                    q.pop_front();
+                                }
+                            }
+                        }
+                    }
+                    Ok(DemuxedItem::Session(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Spawn audio output on a dedicated thread to avoid COM STA conflicts with `winit`.
+        thread::spawn(move || {
+            let host = cpal::default_host();
+            let Some(device) = host.default_output_device() else {
+                warn!("no default audio output device found");
+                return;
+            };
+
+            let supported = match device.default_output_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "failed to query default audio output config");
+                    return;
+                }
+            };
+
+            let sample_format = supported.sample_format();
+            let out_channels = supported.channels() as usize;
+            let out_rate = supported.sample_rate().0;
+            let buffer_size = match supported.buffer_size() {
+                cpal::SupportedBufferSize::Range { min, max } if *min <= 480 && 480 <= *max => {
+                    BufferSize::Fixed(480)
+                }
+                _ => BufferSize::Default,
+            };
+            let mut config: StreamConfig = supported.into();
+            config.buffer_size = buffer_size;
+
+            info!(
+                out_rate,
+                out_channels,
+                ?sample_format,
+                "starting pure-Rust cpal audio output"
+            );
+
+            let cons_buf = Arc::clone(&buffer);
+            let err_fn = |err| warn!(error = %err, "cpal audio stream error");
+
+            let stream = match sample_format {
+                SampleFormat::F32 => device.build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| {
+                        fill_output(data, out_channels, &cons_buf, |s| s as f32 / 32768.0);
+                    },
+                    err_fn,
+                    None,
+                ),
+                SampleFormat::I16 => device.build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        fill_output(data, out_channels, &cons_buf, |s| s);
+                    },
+                    err_fn,
+                    None,
+                ),
+                SampleFormat::U16 => device.build_output_stream(
+                    &config,
+                    move |data: &mut [u16], _| {
+                        fill_output(data, out_channels, &cons_buf, |s| {
+                            (s as i32 + 32768) as u16
+                        });
+                    },
+                    err_fn,
+                    None,
+                ),
+                other => {
+                    warn!(?other, "unsupported cpal sample format");
+                    return;
+                }
+            };
+
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(error = %e, "failed to build cpal output stream");
+                    return;
+                }
+            };
+
+            if let Err(e) = stream.play() {
+                warn!(error = %e, "failed to start cpal audio playback");
+                return;
+            }
+
+            while !stop_audio.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        Some(Self { stop })
+    }
+}
+
+fn fill_output<T: Copy + Default>(
+    data: &mut [T],
+    out_channels: usize,
+    buf: &Arc<Mutex<VecDeque<i16>>>,
+    convert: impl Fn(i16) -> T,
+) {
+    let Ok(mut q) = buf.lock() else {
+        data.fill(T::default());
+        return;
+    };
+
+    for frame in data.chunks_mut(out_channels.max(1)) {
+        let l = q.pop_front().unwrap_or(0);
+        let r = q.pop_front().unwrap_or(l);
+        if out_channels == 1 {
+            let mono = ((l as i32 + r as i32) / 2) as i16;
+            frame[0] = convert(mono);
+        } else {
+            frame[0] = convert(l);
+            frame[1] = convert(r);
+            for ch in frame.iter_mut().skip(2) {
+                *ch = T::default();
+            }
+        }
+    }
+}

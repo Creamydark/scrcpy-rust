@@ -1,0 +1,10 @@
+scrcpy-rust
+Unofficial Rust desktop client for Genymobile/scrcpy.
+
+This project is based on the protocol and architecture of scrcpy
+(https://github.com/Genymobile/scrcpy), developed by Genymobile
+(Romain Vimont / rom1v and contributors) and licensed under the
+Apache License, Version 2.0.
+
+At runtime, scrcpy-rust uses the upstream `scrcpy-server` binary
+distributed by Genymobile/scrcpy under the Apache License, Version 2.0.

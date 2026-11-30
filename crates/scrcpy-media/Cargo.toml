@@ -1,0 +1,16 @@
+[package]
+name = "scrcpy-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scrcpy-protocol = { path = "../scrcpy-protocol" }
+thiserror.workspace = true
+ffmpeg-next = { version = "7", optional = true }
+openh264 = { version = "0.6", optional = true }
+
+[features]
+default = []
+ffmpeg = ["dep:ffmpeg-next"]
+openh264 = ["dep:openh264"]

@@ -1,0 +1,10 @@
+[package]
+name = "scrcpy-adb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scrcpy-protocol = { path = "../scrcpy-protocol" }
+thiserror.workspace = true
+tracing.workspace = true

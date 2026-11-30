@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SCRCPY_SERVER_VERSION: v5.0.1
+
+jobs:
+  build-and-package:
+    name: Build (${{ matrix.os_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: windows-x64
+            runner: windows-latest
+            archive_ext: zip
+          - os_name: linux-x64
+            runner: ubuntu-latest
+            archive_ext: tar.gz
+          - os_name: macos-arm64
+            runner: macos-latest
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            nasm \
+            pkg-config \
+            libasound2-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev
+
+      - name: Install NASM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install nasm
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package Windows portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "dev" }
+          $dir = "scrcpy-rust-$tag-${{ matrix.os_name }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          Copy-Item "target/release/scrcpy-gui.exe" "$dir/"
+          Copy-Item "target/release/scrcpy-cli.exe" "$dir/"
+          Copy-Item "LICENSE", "NOTICE", "README.md" "$dir/"
+
+          # Download upstream scrcpy-server
+          Invoke-WebRequest `
+            -Uri "https://github.com/Genymobile/scrcpy/releases/download/${env:SCRCPY_SERVER_VERSION}/scrcpy-server-${env:SCRCPY_SERVER_VERSION}" `
+            -OutFile "$dir/scrcpy-server"
+
+          # Bundle official Android Platform-Tools (adb.exe + USB DLLs) for zero-setup usage
+          Invoke-WebRequest `
+            -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" `
+            -OutFile "platform-tools.zip"
+          Expand-Archive -Path "platform-tools.zip" -DestinationPath "pt_tmp" -Force
+          Copy-Item "pt_tmp/platform-tools/adb.exe" "$dir/"
+          Copy-Item "pt_tmp/platform-tools/AdbWinApi.dll" "$dir/"
+          Copy-Item "pt_tmp/platform-tools/AdbWinUsbApi.dll" "$dir/"
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$dir.zip" -Force
+
+      - name: Package Unix archive (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_name }}" == v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="dev"
+          fi
+          DIR="scrcpy-rust-${TAG}-${{ matrix.os_name }}"
+          mkdir -p "$DIR" "dist"
+
+          cp target/release/scrcpy-gui "$DIR/"
+          cp target/release/scrcpy-cli "$DIR/"
+          cp LICENSE NOTICE README.md "$DIR/"
+
+          curl -fL \
+            "https://github.com/Genymobile/scrcpy/releases/download/${SCRCPY_SERVER_VERSION}/scrcpy-server-${SCRCPY_SERVER_VERSION}" \
+            -o "$DIR/scrcpy-server"
+
+          chmod +x "$DIR/scrcpy-gui" "$DIR/scrcpy-cli"
+          tar -czf "dist/${DIR}.tar.gz" "$DIR"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os_name }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
