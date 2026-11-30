@@ -3190,7 +3190,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scrcpy-adb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "scrcpy-protocol",
  "thiserror 2.0.21",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "scrcpy-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "scrcpy-adb",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "scrcpy-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "cpal",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "scrcpy-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ffmpeg-next",
  "openh264",
@@ -3236,14 +3236,14 @@ dependencies = [
 
 [[package]]
 name = "scrcpy-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "scrcpy-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minifb",
  "scrcpy-protocol",
